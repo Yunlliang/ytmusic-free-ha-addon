@@ -57,7 +57,7 @@
 
 ### 5. 自动更新与常见问题
 
-- `auto_update: false`（默认）：使用缓存插件，Music Assistant 容器重建时自动恢复。
+- `auto_update: false`（默认）：使用本加载项固定的上游版本缓存，Music Assistant 容器重建时自动恢复。
 - `auto_update: true`：每 24 小时检查上游 `main` 分支提交；发现变化后下载、安装并重启 Music Assistant，可能中断播放。**当前并非按正式 Release 更新。**
 - 加载项日志出现 `Docker unavailable`：检查是否已关闭保护模式。
 - 日志出现 `Provider installed` 但音乐源列表没有出现：确认 Music Assistant 已重启，查看 Music Assistant 自身的错误日志。
@@ -65,11 +65,29 @@
 
 ## 更新策略
 
-配置项 `auto_update` 默认 **false**，仅在首次运行下载插件，之后在 Music Assistant 容器重建时自动恢复缓存。
+配置项 `auto_update` 默认 **false**，在首次运行或加载项更新了固定版本/补丁时下载插件，之后在 Music Assistant 容器重建时自动恢复缓存。
 
 设为 **true** 并重启本加载项后，会每 24 小时查询上游 main 分支最新提交；如与缓存版本不同，下载新版本并重启 Music Assistant。**检查到的每次提交不一定是稳定版本，重启会打断播放。**
 
 上游下载或检查失败时保留缓存，不应影响 LXServer。加载项本身的更新仍由 Home Assistant 管理。
+
+## 切歌加速（1.2.0 起）
+
+配置项 `fast_skip` 默认 **true**。安装时会在原作者代码上打一个本仓库维护的补丁（`patches/fast-skip.patch`）：
+
+- 解析过的播放地址缓存最多 1 小时，重播、回切时不再重新解析；
+- 播放时提前解析后两首（Music Assistant 自身只提前准备下一首），会因此多发一些请求给 YouTube；
+- 不再下载用不到的 HLS 清单。
+
+点播一首从没解析过的歌仍需现场解析。YouTube 插播广告时的等待也无法跳过，只能靠提前解析提前度过。
+
+如果补丁与新版上游代码不兼容，日志会出现 `fast-skip patch does not fit`，并自动改用未修改的原版代码。
+
+**排查慢在哪里**：看 Music Assistant 日志中的 `Resolved stream url for ... in X.Xs`（解析耗时，通常与网络/代理有关）和 `Waiting X.Xs for the pre-roll ad window`（广告等待）。两者都很短但切歌仍慢，则是音频下载、转码或播放器缓冲的问题。
+
+## 版本同步
+
+本版本固定使用原作者 2026-11-27 的提交 `23701fd`（插件版本 1.2.4）。`auto_update: false` 时使用这个版本，以后随加载项更新而更新。
 
 ## 注意事项
 

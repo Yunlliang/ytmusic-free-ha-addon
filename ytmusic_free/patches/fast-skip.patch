@@ -1,0 +1,205 @@
+diff --git a/ytmusic_free/__init__.py b/ytmusic_free/__init__.py
+index 2fb9325..72ca790 100644
+--- a/ytmusic_free/__init__.py
++++ b/ytmusic_free/__init__.py
+@@ -99,6 +99,16 @@ YTM_DOMAIN = "https://music.youtube.com"
+ VARIOUS_ARTISTS_YTM_ID = "UCUTXlgdcKU5vfzFqHOWIvkA"
+ DEFAULT_STREAM_URL_EXPIRATION = 3600  # 1 hour
+ 
++# How long a resolved stream format is reused, how far before the URL's own
++# expiry it is dropped, and how many are kept.
++STREAM_FORMAT_CACHE_TTL = 3600
++STREAM_FORMAT_EXPIRY_MARGIN = 600
++STREAM_FORMAT_CACHE_SIZE = 64
++
++# Queue positions after the current one to resolve ahead of time. Music
++# Assistant preloads only the next one, so a second quick skip had to wait.
++PREFETCH_AHEAD = 2
++
+ # googlevideo answers 403 to any request whose Range header is missing or
+ # open-ended ("bytes=0-"), while a bounded "bytes=0-1023" against the very same
+ # URL answers 206 (the rqh=1 URL parameter; enforcement observed 2026-08-19,
+@@ -1444,12 +1454,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
+         test_notice_survives_the_servers_clear pins both orderings.
+         """
+         await super().loaded_in_mass()
++        self._start_prefetch()
+         self._auth_notice_task = asyncio.get_running_loop().create_task(
+             self._show_auth_notice_when_loaded()
+         )
+ 
+     async def unload(self, is_removed: bool = False) -> None:
+         """Stop a pending auth notice from landing on an unloaded instance."""
++        self._stop_prefetch()
+         task = self._auth_notice_task
+         if isinstance(task, asyncio.Task) and not task.done():
+             task.cancel()
+@@ -2999,6 +3011,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
+             attempt,
+             MAX_STREAM_URL_REFRESHES,
+         )
++        self._drop_stream_format(video_id)
+         stream_format = await self._get_stream_format(video_id)
+         url = stream_format["url"]
+         stale_encode = _stream_encode(stale_url)
+@@ -3039,7 +3052,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
+                 MAX_PREROLL_WAIT,
+             )
+             return
+-        self.logger.debug(
++        self.logger.info(
+             "Waiting %.1fs for the pre-roll ad window on track %s before "
+             "handing over the stream url",
+             wait,
+@@ -3840,7 +3853,126 @@ class YoutubeMusicFreeProvider(MusicProvider):
+         """
+         return self._drop_ai_items(tracks, source)
+ 
++    # ------------------------------------------------------------------
++    # Stream format cache and look-ahead (faster track changes)
++    # ------------------------------------------------------------------
++
++    _format_cache: dict[str, tuple[float, dict[str, Any]]] | None = None
++    _format_tasks: dict[str, asyncio.Task] | None = None
++    _prefetch_tasks: dict[str, tuple[tuple[str, ...], asyncio.Task]] | None = None
++    _prefetch_unsubscribe: Any = None
++
+     async def _get_stream_format(self, item_id: str) -> dict[str, Any]:
++        """Return the stream format for a track, cached while its URL is good.
++
++        Concurrent callers for one video share a single extraction.
++        """
++        video_id, _, _ = _split_track_id(item_id)
++        if self._format_cache is None:
++            self._format_cache, self._format_tasks = {}, {}
++        if cached := self._format_cache.get(video_id):
++            if cached[0] > time.time():
++                return cached[1]
++            del self._format_cache[video_id]
++        task = self._format_tasks.get(video_id)
++        if task is None:
++            task = asyncio.get_running_loop().create_task(self._resolve_stream_format(video_id))
++            self._format_tasks[video_id] = task
++            task.add_done_callback(lambda done: self._store_stream_format(video_id, done))
++        # shield: a skipped track must not cancel an extraction others wait on
++        return await asyncio.shield(task)
++
++    def _store_stream_format(self, video_id: str, task: asyncio.Task) -> None:
++        if self._format_tasks.get(video_id) is task:
++            del self._format_tasks[video_id]
++        if task.cancelled() or task.exception() is not None:
++            return
++        stream_format = task.result()
++        now = time.time()
++        good_until = now + STREAM_FORMAT_CACHE_TTL
++        expire = parse_qs(urlparse(stream_format.get("url") or "").query).get("expire")
++        if expire and expire[0].isdigit():
++            good_until = min(good_until, int(expire[0]) - STREAM_FORMAT_EXPIRY_MARGIN)
++        if good_until <= now:
++            return
++        self._format_cache.pop(video_id, None)
++        self._format_cache[video_id] = (good_until, stream_format)
++        while len(self._format_cache) > STREAM_FORMAT_CACHE_SIZE:
++            del self._format_cache[next(iter(self._format_cache))]
++
++    def _drop_stream_format(self, video_id: str) -> None:
++        """Forget a cached format whose URL stopped serving."""
++        if self._format_cache is not None:
++            self._format_cache.pop(video_id, None)
++
++    def _start_prefetch(self) -> None:
++        # Best effort: a server without these hooks just gets no look-ahead.
++        try:
++            from music_assistant_models.enums import EventType  # noqa: PLC0415
++
++            self._prefetch_unsubscribe = self.mass.subscribe(
++                self._on_queue_updated, EventType.QUEUE_UPDATED
++            )
++        except Exception as err:  # noqa: BLE001
++            self.logger.debug("Look-ahead not available: %s", err)
++
++    def _stop_prefetch(self) -> None:
++        if callable(self._prefetch_unsubscribe):
++            self._prefetch_unsubscribe()
++        self._prefetch_unsubscribe = None
++        for _, task in (self._prefetch_tasks or {}).values():
++            task.cancel()
++        self._prefetch_tasks = None
++
++    def _upcoming_video_ids(self, queue: Any) -> tuple[str, ...]:
++        """Video ids of this instance's tracks just after the current one."""
++        state = getattr(queue, "state", None)
++        index = getattr(queue, "current_index", None)
++        if index is None or getattr(state, "value", state) != "playing":
++            return ()
++        video_ids: list[str] = []
++        for offset in range(1, PREFETCH_AHEAD + 1):
++            item = self.mass.player_queues.get_item(queue.queue_id, index + offset)
++            media_item = getattr(item, "media_item", None)
++            for mapping in getattr(media_item, "provider_mappings", None) or ():
++                if mapping.provider_instance != self.instance_id:
++                    continue
++                item_id = mapping.item_id
++                if PODCAST_EPISODE_SPLITTER in item_id:
++                    _, item_id = _split_episode_id(item_id)
++                video_ids.append(_split_track_id(item_id)[0])
++                break
++        return tuple(video_ids)
++
++    def _on_queue_updated(self, event: Any) -> None:
++        try:
++            queue = event.data
++            video_ids = self._upcoming_video_ids(queue)
++        except Exception as err:  # noqa: BLE001 - never disturb the queue
++            self.logger.debug("Look-ahead skipped: %s", err)
++            return
++        if not video_ids:
++            return
++        if self._prefetch_tasks is None:
++            self._prefetch_tasks = {}
++        previous = self._prefetch_tasks.get(queue.queue_id)
++        if previous:
++            if previous[0] == video_ids:
++                return
++            previous[1].cancel()
++        task = asyncio.get_running_loop().create_task(self._prefetch(video_ids))
++        self._prefetch_tasks[queue.queue_id] = (video_ids, task)
++
++    async def _prefetch(self, video_ids: tuple[str, ...]) -> None:
++        # Let a burst of "next" presses settle before spending extractions.
++        await asyncio.sleep(1.5)
++        for video_id in video_ids:
++            try:
++                await self._get_stream_format(video_id)
++            except Exception as err:  # noqa: BLE001 - playback will report it
++                self.logger.debug("Look-ahead for %s failed: %s", video_id, err)
++
++    async def _resolve_stream_format(self, item_id: str) -> dict[str, Any]:
+         """Extract the best audio stream URL via yt-dlp (no cookies required)."""
+ 
+         prefer_quality = self._prefer_quality
+@@ -3887,7 +4019,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
+                 # that moving target for us, so let them. See PR #44.
+                 "extractor_args": {
+                     "youtube": {
+-                        "skip": ["translated_subs", "dash"]
++                        # hls too: get_audio_stream fetches plain files and
++                        # cannot play a playlist, so that manifest is wasted time.
++                        "skip": ["translated_subs", "dash", "hls"]
+                     },
+                 },
+             }
+@@ -3946,7 +4080,12 @@ class YoutubeMusicFreeProvider(MusicProvider):
+ 
+                 return stream_format
+ 
+-        return await asyncio.to_thread(_extract)
++        started = time.monotonic()
++        stream_format = await asyncio.to_thread(_extract)
++        self.logger.info(
++            "Resolved stream url for %s in %.1fs", video_id, time.monotonic() - started
++        )
++        return stream_format
+ 
+     def _catalog_audio_format(self) -> AudioFormat:
+         """Format a catalog entry advertises before any stream is resolved.

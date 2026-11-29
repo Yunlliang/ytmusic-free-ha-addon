@@ -2,3 +2,6 @@ configuration:
   auto_update:
     name: 自动跟随原作者更新
     description: 开启后每24小时检查上游 main 分支；有更新时重启 Music Assistant。
+  fast_skip:
+    name: 切歌加速补丁
+    description: 缓存播放地址并提前解析后两首。修改后重启本加载项生效（会重启 Music Assistant）。
