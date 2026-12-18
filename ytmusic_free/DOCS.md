@@ -57,17 +57,17 @@
 
 ### 5. 自动更新与常见问题
 
-- `auto_update: false`（默认）：使用本加载项固定的上游版本缓存，Music Assistant 容器重建时自动恢复。
-- `auto_update: true`：每 24 小时检查上游 `main` 分支提交；发现变化后下载、安装并重启 Music Assistant，可能中断播放。**当前并非按正式 Release 更新。**
+- `auto_update: true`（默认）：启动时及每 24 小时检查上游 `main` 分支提交；发现变化后下载、安装并重启 Music Assistant，可能中断播放。**当前并非按正式 Release 更新。**
+- `auto_update: false`：使用本加载项固定的上游版本缓存，Music Assistant 容器重建时自动恢复。
 - 加载项日志出现 `Docker unavailable`：检查是否已关闭保护模式。
 - 日志出现 `Provider installed` 但音乐源列表没有出现：确认 Music Assistant 已重启，查看 Music Assistant 自身的错误日志。
 - 需要撤销浏览器授权：清除 Music Assistant 中保存的 Cookie，并在 Google 账户中管理登录会话。
 
 ## 更新策略
 
-配置项 `auto_update` 默认 **false**，在首次运行或加载项更新了固定版本/补丁时下载插件，之后在 Music Assistant 容器重建时自动恢复缓存。
+配置项 `auto_update` 默认 **true**，启动时及每 24 小时查询上游 `main` 分支最新提交；如与缓存版本不同，下载新版本并重启 Music Assistant。**检查到的每次提交不一定是稳定版本，重启会打断播放。**
 
-设为 **true** 并重启本加载项后，会每 24 小时查询上游 main 分支最新提交；如与缓存版本不同，下载新版本并重启 Music Assistant。**检查到的每次提交不一定是稳定版本，重启会打断播放。**
+设为 **false** 并重启本加载项后，只使用本加载项固定的上游版本缓存，在 Music Assistant 容器重建时自动恢复。
 
 上游下载或检查失败时保留缓存，不应影响 LXServer。加载项本身的更新仍由 Home Assistant 管理。
 
@@ -87,7 +87,7 @@
 
 ## 版本同步
 
-本版本固定使用原作者 2026-11-27 的提交 `23701fd`（插件版本 1.2.4）。`auto_update: false` 时使用这个版本，以后随加载项更新而更新。
+本版本固定使用原作者 2026-12-07 的提交 `c790dd5`（插件版本 1.2.5）。`auto_update: false` 时使用这个版本，以后随加载项更新而更新。
 
 ## 注意事项
 
